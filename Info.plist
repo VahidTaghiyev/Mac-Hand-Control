@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.handlens.camera</string>
+<key>CFBundleExecutable</key><string>HandLens</string>
+<key>CFBundleName</key><string>Hand Lens</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>8</string>
+<key>CFBundleShortVersionString</key><string>1.7</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>NSCameraUsageDescription</key><string>Hand Lens uses live video to detect hand gestures, nose movement, blinks and head tilt on this Mac. No video is saved or sent.</string>
+</dict></plist>
