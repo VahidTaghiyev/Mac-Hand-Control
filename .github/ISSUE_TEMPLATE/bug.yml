@@ -1,0 +1,21 @@
+name: Bug report
+description: Report a reproducible problem with Hand Lens
+body:
+  - type: input
+    id: versions
+    attributes:
+      label: Hand Lens and macOS versions
+    validations:
+      required: true
+  - type: input
+    id: mode
+    attributes:
+      label: Control mode and status text
+      placeholder: Right pinch, Balanced, Ready
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include expected and actual behavior. Omit personal data and camera footage.
+    validations:
+      required: true

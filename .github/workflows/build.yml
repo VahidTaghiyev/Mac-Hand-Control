@@ -1,0 +1,58 @@
+name: Build and test
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build, test and verify the extracted app
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            zsh scripts/package.zsh "$GITHUB_REF_NAME"
+          else
+            zsh scripts/package.zsh
+          fi
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
+        with:
+          name: hand-lens
+          path: build/Hand-Lens-*.zip*
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: hand-lens
+          path: dist
+      - name: Publish macOS download and SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v version="$version" '/^## / { if (found) exit; found=($2==version); next } found' CHANGELOG.md > notes.md
+          test -s notes.md
+          printf '\n**Install** — Download the arm64 ZIP below. Requires Apple Silicon and macOS 13+. Ad hoc signed, not notarized. [Setup and permissions](https://github.com/%s#installation).\n' "$GITHUB_REPOSITORY" >> notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Hand Lens $version" --notes-file notes.md dist/*
