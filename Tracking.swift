@@ -67,8 +67,9 @@ private struct Track {
     mutating func observe(_ hand:Hand, palm next:Palm, at now:Double) -> Hand {
         if let d = next.change(from:palm), now > time {
             let dt = max(0.016,now-time)
-            velocity.x = 0.45*velocity.x + 0.55*d.x/dt
-            velocity.y = 0.45*velocity.y + 0.55*d.y/dt
+            let keep = pow(0.45,dt*30)
+            velocity.x = keep*velocity.x + (1-keep)*d.x/dt
+            velocity.y = keep*velocity.y + (1-keep)*d.y/dt
         }
         let oldScale = palm.scale
         palm = next

@@ -8,21 +8,32 @@ struct PointGate {
     private var lastID: Int?
     private var began: Double?
     private var lastTime = -Double.infinity
+    private var confirmed = -Double.infinity
     private(set) var moving = false
+    func recent(_ time:Double) -> Bool { time-confirmed <= 0.14 }
     private(set) var visible = false
 
     mutating func step(_ hand: Hand?, size:CGSize, time:Double) -> PointerSample? {
+        // Preserve an already confirmed point across a short observation gap.
+        // A visible curled finger or changed identity still cancels immediately.
+        if recent(time), hand == nil || (hand?.trackID == lastID && hand?.points[.indexTip] == nil) {
+            moving = false
+            visible = hand != nil
+            return nil
+        }
         if time-lastTime > 0.14 || hand?.trackID != lastID { self = PointGate() }
         lastTime = time
         lastID = hand?.trackID
         visible = hand != nil
         guard let hand, let sample = pointing(hand,size:size) else {
+            confirmed = -Double.infinity
             began = nil
             moving = false
             return nil
         }
         if began == nil { began = time }
         moving = time-(began ?? time) >= 0.028
+        if moving { confirmed = time }
         return moving ? sample : nil
     }
 
@@ -97,7 +108,7 @@ final class HandMouse {
     private let send: (CGEvent) -> Void
     init(cursor:@escaping () -> CGPoint? = { CGEvent(source:nil)?.location },
          screens:@escaping () -> [CGRect] = displayRects,
-         send:@escaping (CGEvent) -> Void = { $0.post(tap:.cghidEventTap) }) {
+         send:@escaping (CGEvent) -> Void = { postInput($0) }) {
         self.cursor = cursor
         self.screens = screens
         self.send = send

@@ -42,21 +42,29 @@ struct Tilt {
 }
 
 final class TiltPanel {
-    let enabled = NSButton(checkboxWithTitle:"Tilt alert",target:nil,action:nil)
+    let enabled = NSButton(checkboxWithTitle:"Head tracking",target:nil,action:nil)
     let test = NSButton(title:"Test sound",target:nil,action:nil)
     let label = NSTextField(labelWithString:"Waiting for face")
     let chime = NSSound(named:"Glass")
     var timer: Timer?
     var state = Tilt()
     weak var display: Display?
+    var changed: ((Bool)->Void)?
+    static func preference(_ prefs:UserDefaults) -> Bool { prefs.bool(forKey:"postureEnabled") }
+    @objc func toggle() {
+        let flag = enabled.state == .on
+        UserDefaults.standard.set(flag,forKey:"postureEnabled")
+        changed?(flag)
+        reset()
+    }
     func install(_ root:NSView, display:Display) {
         self.display = display
-        enabled.state = .on
+        enabled.state = Self.preference(.standard) ? .on : .off
         enabled.target = self
-        enabled.action = #selector(reset)
-        enabled.frame = NSRect(x:18,y:100,width:103,height:26)
-        enabled.toolTip = "Starts at 30° of sideways or forward/backward tilt for 3 seconds. Uncheck to silence."
-        label.frame = NSRect(x:130,y:101,width:670,height:22)
+        enabled.action = #selector(toggle)
+        enabled.frame = NSRect(x:18,y:100,width:133,height:26)
+        enabled.toolTip = "Controls posture alerts. Nose control uses separate landmarks. Starts at 30° of sideways or forward/backward tilt for 3 seconds. Uncheck to silence."
+        label.frame = NSRect(x:157,y:101,width:643,height:22)
         label.font = .monospacedDigitSystemFont(ofSize:13,weight:.medium)
         label.autoresizingMask = [.width]
         test.frame = NSRect(x:812,y:95,width:136,height:36)
@@ -64,23 +72,27 @@ final class TiltPanel {
         test.target = self
         test.action = #selector(play)
         for element in [enabled,test,label] { root.addSubview(element) }
+        reset()
     }
     @objc func play() {
         chime?.stop()
         if chime?.play() != true { NSSound.beep() }
     }
-    func silence() {
+    static func cancel(_ timer: inout Timer?, state: inout Tilt) {
         timer?.invalidate()
         timer = nil
+        state = Tilt()
+    }
+    func silence() {
+        Self.cancel(&timer,state:&state)
         chime?.stop()
     }
     @objc func reset() {
         silence()
-        state = Tilt()
         display?.faceBox = nil
-        display?.needsDisplay = true
+        if display?.frameImage != nil { display?.needsDisplay = true }
         label.textColor = .secondaryLabelColor
-        label.stringValue = enabled.state == .on ? "Waiting for face" : "Tilt alert off"
+        label.stringValue = enabled.state == .on ? "Waiting for face" : "Posture alerts off • Nose control still uses face landmarks"
     }
     func update(_ head:Head?) {
         guard enabled.state == .on else { return }
@@ -95,7 +107,7 @@ final class TiltPanel {
                 RunLoop.main.add(repeatSound,forMode:.common)
                 timer = repeatSound
             }
-            label.stringValue = "TILT ALERT   •   Sit upright or uncheck Tilt alert   •   " + details
+            label.stringValue = "TILT ALERT   •   Sit upright or disable Head tracking   •   " + details
             label.textColor = .systemRed
         } else if let since = state.since {
             label.stringValue = details + String(format:"     •     Alert in %.1f s",max(0,3-(now-since)))
@@ -106,6 +118,6 @@ final class TiltPanel {
             label.textColor = head == nil ? .secondaryLabelColor : .systemTeal
         }
         display?.faceColor = label.textColor ?? .white
-        display?.needsDisplay = true
+        if display?.frameImage != nil { display?.needsDisplay = true }
     }
 }

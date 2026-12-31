@@ -61,6 +61,7 @@ final class Display: NSView {
         ctx.translateBy(x:bounds.width,y:0)
         ctx.scaleBy(x:-1,y:1)
         ctx.draw(image,in:rect)
+        Metrics.shared.record("preview")
         ctx.restoreGState()
         if let box = faceBox {
             let origin = mirrored(CGPoint(x:box.maxX,y:box.minY),in:rect)
@@ -155,15 +156,29 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let faceSlot = DispatchSemaphore(value:1)
     let faceRequest = VNDetectFaceRectanglesRequest()
     let landmarkRequest = VNDetectFaceLandmarksRequest()
-    private var noseMode = false
-    var onNose: ((CGImage,FaceInput?,Double)->Void)?
+    let settings = DetectionSettings()
+    var onNose: ((FaceInput?,Double)->Void)?
     func useNose(_ value: Bool) {
-        queue.async { self.noseMode = value }
+        settings.configure(nose:value)
     }
     var lastFace = 0.0
     var onHead: ((Head?)->Void)?
-    let context = CIContext()
-    var update: ((CGImage?,[Hand],String,Double)->Void)?
+    let preview = Preview()
+    // Apply backpressure only on the serial capture queue. AVFoundation discards
+    // late buffers upstream. Every accepted control update reaches the main queue.
+    private let delivery = DispatchSemaphore(value:1)
+    private func deliver(_ work:@escaping ()->Void) {
+        delivery.wait()
+        Metrics.shared.onMain(pts) { [self] in
+            defer { delivery.signal() }
+            work()
+        }
+    }
+    var update: ((CGSize?,[Hand],String,Double)->Void)?
+    var pts:Double?
+    func captureOutput(_ output:AVCaptureOutput,didDrop sample:CMSampleBuffer,from connection:AVCaptureConnection) {
+        Metrics.shared.record("captureDrop")
+    }
     var lastTime = 0.0
     func start() {
         queue.async {
@@ -198,49 +213,66 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
     }
     func stop() { queue.async { self.session.stopRunning() } }
-    func report(_ frame:CGImage?,_ hands:[Hand],_ status:String) {
-        let captured = lastTime
-        DispatchQueue.main.async { self.update?(frame,hands,status,captured) }
+    func report(_ size:CGSize?,_ hands:[Hand],_ status:String, plan:DetectionPlan? = nil, captured:Double = 0) {
+        deliver {
+            if let plan, self.settings.snapshot() != plan { return }
+            self.update?(size,hands,status,captured)
+        }
     }
     func captureOutput(_ output:AVCaptureOutput,didOutput sample:CMSampleBuffer,from connection:AVCaptureConnection) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard (!noseMode || now-lastTime >= 1.0/30.5), let pixel = CMSampleBufferGetImageBuffer(sample) else { return }
+        let plan = settings.snapshot()
+        let noseMode = plan.nose
+        let stats = Metrics.shared
+        pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+        let age = Metrics.host - (pts ?? .nan)
+        let captured = age.isFinite && age >= 0 && age < 60 ? now-age : now
+        stats.record("capture",seconds:pts.map { Metrics.host-$0 })
+        guard !noseMode || now-lastTime >= 1.0/30.5 else { stats.record("noseRateSkip"); return }
+        guard let pixel = CMSampleBufferGetImageBuffer(sample) else { stats.record("missingBuffer"); return }
+        defer { stats.record("processing",seconds:ProcessInfo.processInfo.systemUptime-now) }
         lastTime = now
         autoreleasepool {
-            let source = CIImage(cvPixelBuffer:pixel)
-            guard let image = context.createCGImage(source,from:source.extent) else { return }
+            let size = CGSize(width:CVPixelBufferGetWidth(pixel),height:CVPixelBufferGetHeight(pixel))
             // Use the same roll and pitch detector in both modes, without blocking the cursor.
-            if now-lastFace >= 0.12, faceSlot.wait(timeout:.now()) == .success {
+            if plan.postureDue(now,after:lastFace), faceSlot.wait(timeout:.now()) == .success {
                 lastFace = now
                 faceQueue.async { [self] in
                     defer { faceSlot.signal() }
+                    guard settings.snapshot() == plan else { return }
                     var result: Head?
                     do {
-                        try VNImageRequestHandler(cvPixelBuffer:pixel,orientation:.up).perform([faceRequest])
+                        try stats.timed("posture") { try VNImageRequestHandler(cvPixelBuffer:pixel,orientation:.up).perform([faceRequest]) }
                         if let face = faceRequest.results?.max(by:{ $0.boundingBox.width < $1.boundingBox.width }) {
                             result = Head(face)
                         }
                     } catch { result = nil }
                     let sample = result
-                    DispatchQueue.main.async { self.onHead?(sample) }
+                    DispatchQueue.main.async {
+                        if self.settings.snapshot() == plan { self.onHead?(sample) }
+                    }
                 }
             }
+            guard settings.snapshot() == plan else { stats.record("modeSkip"); return }
+            stats.record("processed")
+            defer { if settings.snapshot() == plan { preview.submit(pixel,time:captured) } }
             if noseMode {
-                let size = CGSize(width:image.width,height:image.height)
                 var input: FaceInput?
                 do {
-                    try VNImageRequestHandler(cvPixelBuffer:pixel,orientation:.up).perform([landmarkRequest])
+                    try stats.timed("nose") { try VNImageRequestHandler(cvPixelBuffer:pixel,orientation:.up).perform([landmarkRequest]) }
                     let faces = landmarkRequest.results ?? []
                     if faces.count == 1, let face = faces.first {
                         input = FaceInput.read(face,size:size)
                     }
                 } catch { input = nil }
                 let sample = input
-                DispatchQueue.main.async { self.onNose?(image,sample,now) }
+                deliver {
+                    if self.settings.snapshot() == plan { self.onNose?(sample,captured) }
+                }
                 return
             }
             do {
-                try VNImageRequestHandler(cvPixelBuffer:pixel,orientation:.up).perform([request])
+                try stats.timed("hands") { try VNImageRequestHandler(cvPixelBuffer:pixel,orientation:.up).perform([request]) }
                 let hands = try (request.results ?? []).compactMap { observation -> Hand? in
                     let points = try observation.recognizedPoints(.all).filter { key,point in
                         point.confidence >= ((key == .thumbTip || key == .indexTip) ? 0.28 : 0.35)
@@ -249,13 +281,65 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                     return Hand(side:observation.chirality,points:points.mapValues { $0.location },
                                 confidence:points.mapValues { $0.confidence })
                 }
-                report(image,hands,hands.isEmpty ? "Show one or both hands" : hands.count == 1 ? "1 hand detected" : "2 hands detected")
-            } catch { report(image,[],"Hand detection unavailable") }
+                report(size,hands,hands.isEmpty ? "Show one or both hands" : hands.count == 1 ? "1 hand detected" : "2 hands detected",plan:plan,captured:captured)
+            } catch { report(size,[],"Hand detection unavailable",plan:plan,captured:captured) }
         }
     }
 }
 
-final class App: NSObject, NSApplicationDelegate {
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    let previewToggle = NSButton(checkboxWithTitle:"Show preview",target:nil,action:nil)
+    let performance = NSPopUpButton()
+    var ready = false
+    private var previewActive = false
+    private var previewSince = 0.0
+    private func updatePreview() {
+        let mode = PowerMode(rawValue:performance.indexOfSelectedItem) ?? .balanced
+        let requested = previewToggle.state == .on
+        previewActive = PreviewPlan.visible(requested,running:active,minimized:window.isMiniaturized,
+                                            exposed:window.occlusionState.contains(.visible))
+        previewSince = ProcessInfo.processInfo.systemUptime
+        camera.preview.configure(previewActive,mode:mode)
+        view.frameImage = nil
+        view.hands = []
+        view.nose = nil
+        view.faceBox = nil
+        if active { view.message = requested ? "Waiting for live preview…" : "Preview hidden • Camera on" }
+        view.needsDisplay = true
+    }
+    func windowDidChangeOcclusionState(_ notification:Notification) { updatePreview() }
+    func windowDidMiniaturize(_ notification:Notification) { updatePreview() }
+    func windowDidDeminiaturize(_ notification:Notification) { updatePreview() }
+    @objc func changePerformance() {
+        UserDefaults.standard.set(previewToggle.state == .on,forKey:"showPreview")
+        UserDefaults.standard.set(performance.indexOfSelectedItem,forKey:"powerMode")
+        updatePreview()
+    }
+    func installPerformance(_ root:NSView) {
+        let prefs = UserDefaults.standard
+        prefs.register(defaults:["showPreview":true])
+        previewToggle.state = prefs.bool(forKey:"showPreview") ? .on : .off
+        previewToggle.frame = NSRect(x:18,y:139,width:155,height:26)
+        previewToggle.toolTip = "Only hides the image. Stop camera ends tracking."
+        let label = NSTextField(labelWithString:"Performance")
+        label.frame = NSRect(x:187,y:141,width:105,height:21)
+        performance.frame = NSRect(x:288,y:137,width:182,height:30)
+        performance.addItems(withTitles:PowerMode.allCases.map { $0.label })
+        performance.selectItem(at:(PowerMode(rawValue:prefs.integer(forKey:"powerMode")) ?? .balanced).rawValue)
+        performance.setAccessibilityLabel("Performance")
+        performance.toolTip = "Preview caps: 10, 30 or 60 FPS. Tracking runs independently."
+        root.addSubview(label)
+        for control:NSControl in [previewToggle,performance] {
+            control.target = self
+            control.action = #selector(changePerformance)
+            root.addSubview(control)
+        }
+        camera.preview.display = { [weak self] image,time in
+            guard let self, self.previewActive, time >= self.previewSince else { return }
+            self.view.frameImage = image
+            self.view.needsDisplay = true
+        }
+    }
     let camera = Camera()
     let tilt = TiltPanel()
     let view = Display()
@@ -273,12 +357,13 @@ final class App: NSObject, NSApplicationDelegate {
     func showMode() {
         for (button, option) in [(handButton,Mode.hand),(noseButton,Mode.nose)] {
             let selected = mode == option
-            button.state = selected ? .on : .off
-            button.bezelColor = selected ? (waiting ? .systemOrange : .systemTeal) : nil
+            button.title = selected && access.pending ? "Cancel request" : (option == .hand ? "Hand control" : "Nose control")
+            button.state = selected && controlling ? .on : .off
+            button.bezelColor = selected ? (controlling ? .systemTeal : .systemOrange) : nil
         }
         swap.isEnabled = mode != .nose
         tuning.isHidden = mode != .hand
-        let bottom:CGFloat = mode == .hand ? 178 : 136
+        let bottom:CGFloat = mode == .hand ? 214 : 172
         if let root = window.contentView {
             view.frame = NSRect(x:0,y:bottom,width:root.bounds.width,height:root.bounds.height-bottom)
         }
@@ -315,7 +400,7 @@ final class App: NSObject, NSApplicationDelegate {
     let speedLabel = NSTextField(labelWithString:"")
     let thresholds:[CGFloat] = [0.17,0.225,0.29]
     func installTuning(_ root:NSView) {
-        tuning.frame = NSRect(x:0,y:136,width:960,height:42)
+        tuning.frame = NSRect(x:0,y:172,width:960,height:42)
         tuning.autoresizingMask = [.width]
         root.addSubview(tuning)
         let prefs = UserDefaults.standard
@@ -379,70 +464,103 @@ final class App: NSObject, NSApplicationDelegate {
         handMouse.resetMovement()
         view.gripping = false
     }
-    var controlling = false
-    var globalKey: Any?
-    var localKey: Any?
-    var permissionTimer: Timer?
-    var waiting = false
-    var requested = false
-    var stopHint = "Esc in Hand Lens stops"
+    private var access = MouseAccess.idle
+    private var controlling:Bool { access == .controlling }
+    private var globalKey: Any?
+    private var localKey: Any?
+    private var permissionTimer: Timer?
+    private var requested = false
+    private var stopHint = "Esc in Hand Lens stops"
+    private let settingsButton = NSButton()
+    private let revealButton = NSButton()
+    private var privacyPane:String {
+        if #available(macOS 27, *) { return "Device Control and Data Access" }
+        return "Accessibility"
+    }
+    private func installAccessHelp(_ root:NSView) {
+        settingsButton.title = "Mouse access…"
+        settingsButton.action = #selector(openPrivacy)
+        settingsButton.frame = NSRect(x:474,y:136,width:137,height:32)
+        settingsButton.toolTip = "Open Privacy & Security → " + privacyPane
+        revealButton.title = "Show this app"
+        revealButton.action = #selector(revealBuild)
+        revealButton.frame = NSRect(x:611,y:136,width:128,height:32)
+        revealButton.toolTip = "If already enabled, remove the old Hand Lens entry and add this copy. " + Bundle.main.bundlePath
+        for control in [settingsButton,revealButton] {
+            control.target = self
+            control.bezelStyle = .rounded
+            root.addSubview(control)
+        }
+    }
+    @objc private func openPrivacy() {
+        guard let url = URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") else { return }
+        NSWorkspace.shared.open(url)
+    }
+    @objc private func revealBuild() {
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+    }
+    private func displayAccess(_ granted:Bool) {
+        for button in [settingsButton,revealButton] { button.isHidden = granted || !active }
+        switch access {
+        case .idle:
+            hint.stringValue = !active ? "Start the camera to use mouse control" :
+                granted ? "Mouse access ready • Select Hand control or Nose control" : "Mouse access required • Select a mode to request access"
+        case .blocked:
+            hint.stringValue = "Allow this app in " + privacyPane + ". Already on? Remove the old entry and add this copy."
+        case .returnToApp:
+            hint.stringValue = "Mouse access granted. Return to Hand Lens to start."
+        case .controlling: break
+        }
+    }
     func stopMouse() {
-        waiting = false
-        controlling = false
+        access = .idle
         resetHands()
         permissionTimer?.invalidate()
+        permissionTimer = nil
         if let key = globalKey { NSEvent.removeMonitor(key); globalKey = nil }
         if let key = localKey { NSEvent.removeMonitor(key); localKey = nil }
         mode = nil
         camera.useNose(false)
+        updatePreview()
+        tilt.reset()
         view.nose = nil
         noseTracker = NoseControl()
         showMode()
-        hint.stringValue = CGPreflightPostEventAccess()
-            ? "Select Hand control or Nose control to start"
-            : "Select a mode to request mouse access"
+        displayAccess(CGPreflightPostEventAccess())
     }
     @objc func toggleMouse(_ sender:NSButton) {
         let choice: Mode = sender === noseButton ? .nose : .hand
         let wasSelected = choice == mode
         stopMouse()
-        guard !wasSelected, active, view.frameImage != nil else { return }
+        guard !wasSelected, active, ready else { return }
         mode = choice
         modeSince = ProcessInfo.processInfo.systemUptime
         camera.useNose(choice == .nose)
-        if CGPreflightPostEventAccess() { startMouse(); return }
-        waiting = true
+        updatePreview()
+        access = .blocked
         showMode()
-        hint.stringValue = "Allow Hand Lens in Device Control and Data Access."
-        if !requested {
+        let timer = Timer(timeInterval:0.6,repeats:true) { [weak self] _ in self?.refreshAccess() }
+        permissionTimer = timer
+        RunLoop.main.add(timer,forMode:.common)
+        if !CGPreflightPostEventAccess() && !requested {
             requested = true
             _ = CGRequestPostEventAccess()
-        } else if let url = URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
-        guard waiting else { return }
-        permissionTimer = Timer.scheduledTimer(withTimeInterval:0.6,repeats:true) { [weak self] _ in
-            self?.refreshAccess()
         }
         refreshAccess()
     }
-    func applicationDidBecomeActive(_ notification:Notification) {
-        refreshAccess()
-    }
+    func applicationDidBecomeActive(_ notification:Notification) { refreshAccess() }
+    func windowDidBecomeKey(_ notification:Notification) { refreshAccess() }
     func refreshAccess() {
-        guard active, !controlling, CGPreflightPostEventAccess() else { return }
-        if waiting {
-            if NSApp.isActive, window.isKeyWindow { startMouse() }
-            else { hint.stringValue = "Mouse access granted. Return to Hand Lens to start." }
-        } else {
-            hint.stringValue = "Select Hand control or Nose control to start"
-        }
+        guard active else { return }
+        let granted = CGPreflightPostEventAccess()
+        let next = access.checked(granted:granted,foreground:NSApp.isActive && window.isKeyWindow,ready:ready)
+        if next == .idle && access != .idle { stopMouse(); return }
+        let starting = next == .controlling && !controlling
+        access = next
+        displayAccess(granted)
+        if starting { startMouse() }
     }
-    func startMouse() {
-        guard !controlling, active, view.frameImage != nil, CGPreflightPostEventAccess() else { return }
-        waiting = false
-        permissionTimer?.invalidate()
-        controlling = true
+    private func startMouse() {
         gestures = Gestures()
         noseTracker = NoseControl()
         modeSince = ProcessInfo.processInfo.systemUptime
@@ -457,9 +575,6 @@ final class App: NSObject, NSApplicationDelegate {
         localKey = NSEvent.addLocalMonitorForEvents(matching:.keyDown) { [weak self] event in
             if event.keyCode == 53 { self?.stopMouse(); return nil }
             return event
-        }
-        permissionTimer = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
-            if !CGPreflightPostEventAccess() { self?.stopMouse() }
         }
     }
     func track(_ hands:[Hand], _ size:CGSize, _ now:Double) {
@@ -496,18 +611,23 @@ final class App: NSObject, NSApplicationDelegate {
         item.submenu = NSMenu()
         item.submenu?.addItem(withTitle:"Quit Hand Lens",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
         NSApp.mainMenu = menu
-        window = NSWindow(contentRect:NSRect(x:0,y:0,width:960,height:676),
+        window = NSWindow(contentRect:NSRect(x:0,y:0,width:960,height:712),
                           styleMask:[.titled,.closable,.resizable,.miniaturizable],backing:.buffered,defer:false)
-        window.title = "Hand Lens"
+        window.title = "Hand Lens " + (Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "")
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named:.darkAqua)
         window.contentMinSize = NSSize(width:745,height:400)
         let root = window.contentView!
-        view.frame = NSRect(x:0,y:136,width:960,height:540)
+        view.frame = NSRect(x:0,y:172,width:960,height:540)
         view.autoresizingMask = [.width,.height]
         root.addSubview(view)
         tilt.install(root,display:view)
+        tilt.changed = { [weak self] flag in self?.camera.settings.configure(head:flag) }
+        camera.settings.configure(head:tilt.enabled.state == .on)
         installTuning(root)
+        installPerformance(root)
+        installAccessHelp(root)
+        window.delegate = self
         camera.onHead = { [weak self] head in
             guard let self, self.active else { return }
             self.tilt.update(head)
@@ -551,16 +671,14 @@ final class App: NSObject, NSApplicationDelegate {
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps:true)
-        camera.onNose = { [weak self] image,input,time in
+        camera.onNose = { [weak self] input,time in
             guard let self, self.active, self.mode == .nose, time >= self.modeSince else { return }
-            self.view.frameImage = image
-            self.view.hands = []
-            self.view.nose = input
-            self.view.needsDisplay = true
+            if self.previewActive { self.view.nose = input }
             let current = ProcessInfo.processInfo.systemUptime-time < 0.25 ? input : nil
+            if ProcessInfo.processInfo.systemUptime-time >= 0.25 { Metrics.shared.record("staleNose") }
             let movement = self.noseTracker.step(current,time:time)
             self.view.blinking = self.noseTracker.closing
-            self.status.stringValue = (self.controlling ? "Nose control" : "Nose preview") + "    ·    " + self.noseTracker.feedback
+            self.status.stringValue = self.access.prefix + (self.controlling ? "Nose control" : "Nose preview") + "    ·    " + self.noseTracker.feedback
             if self.controlling {
                 self.hint.stringValue = "Move your nose to steer    •    " + self.stopHint
                 if let current {
@@ -568,12 +686,13 @@ final class App: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        camera.update = { [weak self] frame,rawHands,message,captured in
+        camera.update = { [weak self] size,rawHands,message,captured in
             guard let self, self.active else { return }
-            guard let frame else { self.inactive(message); return }
+            guard let size else { self.inactive(message); return }
             guard self.mode != .nose else { return }
-            let size = CGSize(width:frame.width,height:frame.height)
+            self.ready = true
             let fresh = ProcessInfo.processInfo.systemUptime-captured < 0.20
+            if !fresh { Metrics.shared.record("staleHand") }
             let hands = self.tracker.update(fresh ? rawHands : [],size:size,time:captured,
                 locked:self.gestures.lockedSides(swap:self.view.swap))
             self.handButton.isEnabled = true
@@ -581,12 +700,10 @@ final class App: NSObject, NSApplicationDelegate {
             if self.controlling, self.mode == .hand, captured >= self.modeSince {
                 self.track(hands,size,captured)
             }
-            self.view.frameImage = frame
-            self.view.hands = hands
-            self.view.needsDisplay = true
+            if self.previewActive { self.view.hands = hands }
             let uncertain = hands.contains { $0.side == .unknown }
             let note = !fresh ? "Waiting for live video" : uncertain ? "Checking hand identity…" : message
-            self.status.stringValue = (self.mode == .hand ? (self.controlling ? "Hand control    ·    " : "Hand preview    ·    ") : "") + note
+            self.status.stringValue = self.access.prefix + (self.mode == .hand ? (self.controlling ? "Hand control    ·    " : "Hand preview    ·    ") : "") + note
         }
         toggle()
     }
@@ -597,6 +714,7 @@ final class App: NSObject, NSApplicationDelegate {
     }
     func inactive(_ message:String) {
         active = false
+        ready = false
         tracker = HandTracker()
         tilt.reset()
         stopMouse()
@@ -613,10 +731,13 @@ final class App: NSObject, NSApplicationDelegate {
     }
     @objc func toggle() {
         if active { inactive("Camera paused"); return }
+        camera.settings.configure(nose:false)
         active = true
+        refreshAccess()
+        updatePreview()
         button.title = "Stop camera"
         status.stringValue = "Starting camera…"
-        view.message = "Starting camera…"
+        if previewToggle.state == .on { view.message = "Starting camera…" }
         view.needsDisplay = true
         switch AVCaptureDevice.authorizationStatus(for:.video) {
         case .authorized: camera.start()
@@ -690,11 +811,15 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(!tilt.ringing)
     precondition(NSSound(named:"Glass") != nil)
     print("Tilt delay, missing face, recovery, frame gap and sound loading passed")
+    testMouseAccess()
+    testPreview()
+    testPlan()
     testNose()
     testTracking()
     testDrag()
     testTwoPinches()
     testDragRelease()
+    testMotion()
     exit(0)
 }
 
