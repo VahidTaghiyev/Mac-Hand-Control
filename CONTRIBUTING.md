@@ -17,3 +17,5 @@ For input changes, check real hardware when available. Test both steering modes,
 - Run `zsh scripts/package.zsh v1.8.3` with the intended version tag. This builds, tests, extracts, verifies and checksums the download.
 - For local development, set HAND_LENS_SIGN_IDENTITY to a consistent signing identity if available. GitHub builds use ad hoc signing.
 - After verifying main, push an annotated tag matching the version. GitHub Actions builds the tagged source and publishes the ZIP and SHA-256 file under Releases. Check both assets. Do not move an existing release tag.
+
+If GitHub skips a tag event, rerun **Build and test** on main. Publication requires the tagged source, resources, tests and build scripts to match. An existing release is left intact.

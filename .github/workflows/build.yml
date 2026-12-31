@@ -5,28 +5,44 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   verify:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Build, test and verify the extracted app
+      - name: Check release version against the tagged source
+        id: version
+        if: github.event_name != 'pull_request'
         shell: bash
         run: |
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            zsh scripts/package.zsh "$GITHUB_REF_NAME"
-          else
-            zsh scripts/package.zsh
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)
+          tag="v$version"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Tag does not match the bundle version."
+            exit 1
           fi
+          # A new workflow and tag may arrive together with only a branch run.
+          # Recover a missing release only when the build inputs match exactly.
+          if git rev-parse --verify --quiet "refs/tags/$tag^{commit}" &&
+             git merge-base --is-ancestor "refs/tags/$tag" HEAD &&
+             git diff --quiet "refs/tags/$tag" HEAD -- Resources Sources Tests scripts; then
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build, test and verify the extracted app
+        run: zsh scripts/package.zsh
       - uses: actions/upload-artifact@v4
-        if: github.ref_type == 'tag'
+        if: steps.version.outputs.tag != ''
         with:
           name: hand-lens
           path: build/Hand-Lens-*.zip*
@@ -34,9 +50,10 @@ jobs:
           retention-days: 3
 
   release:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: needs.verify.outputs.tag != '' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
     needs: verify
     runs-on: ubuntu-latest
+    concurrency: publish-${{ needs.verify.outputs.tag }}
     permissions:
       contents: write
     steps:
@@ -50,9 +67,14 @@ jobs:
       - name: Publish macOS download and SHA-256
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release already exists. Preserving the original download."
+            exit 0
+          fi
+          version="${TAG#v}"
           awk -v version="$version" '/^## / { if (found) exit; found=($2==version); next } found' CHANGELOG.md > notes.md
           test -s notes.md
           printf '\n**Install** — Download the arm64 ZIP below. Requires Apple Silicon and macOS 13+. Ad hoc signed, not notarized. [Setup and permissions](https://github.com/%s#installation).\n' "$GITHUB_REPOSITORY" >> notes.md
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Hand Lens $version" --notes-file notes.md dist/*
+          gh release create "$TAG" --verify-tag --title "Hand Lens $version" --notes-file notes.md dist/*
