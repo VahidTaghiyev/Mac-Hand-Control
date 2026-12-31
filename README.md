@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/VahidTaghiyev/Mac-Hand-Control/releases/latest"><strong>Download for Mac</strong></a>
+  <a href="https://raw.githubusercontent.com/VahidTaghiyev/Mac-Hand-Control/896add987eab0f088d3c293a607f1a7fa1638e4f/Hand%20Lens.app.zip"><strong>Download 1.8.3 for Mac</strong></a>
   &nbsp; · &nbsp; <a href="#controls">Controls</a>
   &nbsp; · &nbsp; <a href="docs/troubleshooting.md">Troubleshooting</a>
   &nbsp; · &nbsp; <a href="CHANGELOG.md">What’s new</a>
@@ -33,7 +33,7 @@ For hands-free use, switch to **Nose control**. Hand Lens learns your open-eye p
 
 You’ll need an Apple Silicon Mac running macOS 13 or later and a camera.
 
-1. Open the [latest release](https://github.com/VahidTaghiyev/Mac-Hand-Control/releases/latest) and download the **arm64 ZIP** under Assets. Unzip it and move **Hand Lens.app** to Applications.
+1. [Download Hand Lens 1.8.3](https://raw.githubusercontent.com/VahidTaghiyev/Mac-Hand-Control/896add987eab0f088d3c293a607f1a7fa1638e4f/Hand%20Lens.app.zip), unzip it and move **Hand Lens.app** to Applications.
 2. Open Hand Lens and allow camera access. Select **Hand control** or **Nose control**.
 3. Grant mouse access under **System Settings → Privacy & Security → Device Control and Data Access** (called **Accessibility** on some versions). Return to Hand Lens.
 

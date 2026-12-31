@@ -29,7 +29,13 @@ Check camera permission under Privacy & Security → Camera. Enable **Show previ
 
 ## Verify a download
 
-Download both the app ZIP and its matching .sha256 file from the same release. In that directory, substitute your version for 1.8.3.
+For the original 1.8.3 download linked in the README, run this command in your download folder.
+
+```sh
+echo "b3d5940f80cef2aaa00d0aa4ae20ce75bde843d69a0dbf0d9b44d940f5d9fa23  Hand Lens.app.zip" | shasum -a 256 -c -
+```
+
+For [GitHub Releases](https://github.com/VahidTaghiyev/Mac-Hand-Control/releases), download both the versioned ZIP and its matching .sha256 file. In that directory, substitute your version for 1.8.3.
 
 ```sh
 shasum -a 256 -c Hand-Lens-1.8.3-arm64.zip.sha256
